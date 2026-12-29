@@ -150,7 +150,7 @@ class WorkerTest(unittest.TestCase):
     def test_jobs_run_off_the_event_loop_one_at_a_time(self):
         active, most, ticks = [0], [0], [0]
 
-        def slow(job):
+        def slow(job, *_):
             active[0] += 1
             most[0] = max(most[0], active[0])
             time.sleep(0.2)
@@ -171,6 +171,25 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(asyncio.run(main()), [1, 2])
         self.assertEqual(most[0], 1)
         self.assertGreater(ticks[0], 10)
+
+    def test_cancelling_reaches_running_and_waiting_jobs(self):
+        started, stopped = [], []
+
+        def generate(job):
+            started.append(job)
+            stopped.append(worker._cancelled.wait(5))
+            return {}
+
+        async def main():
+            tasks = [asyncio.create_task(worker.async_handler(i)) for i in (1, 2)]
+            await asyncio.sleep(0.2)
+            for task in reversed(tasks):
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        with mock.patch.object(worker, "handler", generate):
+            asyncio.run(main())
+        self.assertEqual((started, stopped), ([1], [True]))
 
     def test_dimensions(self):
         for size in ((1280, 516), (1920, 1080), (1080, 1920), (320, 128)):
@@ -242,6 +261,20 @@ class RealPipelineTest(unittest.TestCase):
         self.assertNotIn("prepare_masks", vars(pipeline))
         return masks[0]
 
+    def test_cancelled_job_stops_at_the_next_step(self):
+        real, steps = worker.stop_if_cancelled, []
+
+        def cancel_after_first(*args):
+            steps.append(1)
+            worker._cancelled.set()
+            return real(*args)
+
+        self.addCleanup(worker._cancelled.clear)
+        with mock.patch.object(worker, "stop_if_cancelled", cancel_after_first), \
+                self.assertRaisesRegex(AssertionError, "cancelled"):
+            self.run_tiny(5, 0, 0)
+        self.assertEqual(len(steps), 1)
+
     def test_all_kept_latents_are_marked_kept(self):
         # 1 reference, then 5 kept frames = 2 latents, then 19 more frames = 5 latents (padded to 25 frames)
         self.assertEqual(self.run_tiny(24, 1, 5), [0, 0, 0, 1, 1, 1, 1, 1])
@@ -280,7 +313,11 @@ class ClientTest(unittest.TestCase):
                 state = {"status": "FAILED", **output} if "error" in output else {"status": "COMPLETED", "output": output}
                 job = f"j{len(test.bodies)}"
                 test.jobs[job] = state
-                self.reply({"id": job}, test.run_reply(len(test.bodies)))
+                code = test.run_reply(len(test.bodies))
+                if code == "drop":
+                    self.close_connection = True
+                    return
+                self.reply({"id": job}, code)
 
             def do_GET(self):
                 job = self.path.rsplit("/", 1)[1]
@@ -388,10 +425,30 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(len(self.bodies), 5)
 
     def test_unclear_submission_is_never_repeated(self):
-        self.run_reply = lambda n: 502
-        with self.assertRaisesRegex(SystemExit, "may have started"):
+        for answer in (502, "drop"):
+            self.bodies.clear()
+            self.run_reply = lambda n, answer=answer: answer
+            with self.assertRaisesRegex(SystemExit, "may have started"):
+                self.run_client()
+            self.assertEqual(len(self.bodies), 1)
+
+    def test_dry_run_submits_nothing(self):
+        with mock.patch.object(sys, "argv", self.argv("--dry-run")):
+            client.main()
+        self.assertEqual(self.bodies, [])
+
+    def test_vanished_new_job_is_not_paid_for_again(self):
+        self.status_reply = lambda job, n: self.jobs.pop(job, None) and None
+        with self.assertRaisesRegex(SystemExit, "404"):
             self.run_client()
         self.assertEqual(len(self.bodies), 1)
+
+    def test_failed_cancel_keeps_the_job_on_record(self):
+        record = self.tmp / "x.job"
+        record.write_text("j1")
+        with mock.patch.object(client, "call", side_effect=RuntimeError("offline")):
+            client.cancel("b", "k", "j1", record)
+        self.assertTrue(record.exists())
 
     def test_job_left_by_a_killed_run_is_picked_up(self):
         self.status_reply = lambda job, n: {"status": "IN_PROGRESS"}
