@@ -48,6 +48,8 @@ DEFAULT_NEGATIVE_PROMPT = (
 )
 
 pipe = None
+_one_at_a_time = threading.Lock()
+_cancelled = threading.Event()  # belongs to the job that is running
 
 
 def load_pipeline():
@@ -128,6 +130,13 @@ def make_control(frame: np.ndarray, control: str, shadow_lift: float) -> np.ndar
         smooth = cv2.bilateralFilter(gray, 7, 40, 5)
         gray = cv2.Canny(smooth, 40, 110)
     return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+
+
+def stop_if_cancelled(pipeline, step, timestep, tensors: dict) -> dict:
+    """Called after every denoising step, so that a cancelled job stops using the GPU."""
+    if _cancelled.is_set():
+        raise RuntimeError("cancelled")
+    return tensors
 
 
 @contextmanager
@@ -272,6 +281,7 @@ def handler(job: dict) -> dict:
                 guidance_scale=guidance_scale,
                 generator=torch.Generator(device="cpu").manual_seed(seed),
                 output_type="np",
+                callback_on_step_end=stop_if_cancelled,
             )
     except Exception as exc:
         torch.cuda.empty_cache()
@@ -293,11 +303,12 @@ def handler(job: dict) -> dict:
     }
 
 
-_one_at_a_time = threading.Lock()
-
-
-def _locked_handler(job: dict) -> dict:
+def _locked_handler(job: dict, cancelled: threading.Event | None = None) -> dict:
+    global _cancelled
     with _one_at_a_time:
+        _cancelled = cancelled or threading.Event()
+        if _cancelled.is_set():
+            return {"error": "Cancelled before it started."}
         return handler(job)
 
 
@@ -306,7 +317,12 @@ async def async_handler(job: dict) -> dict:
     Run the job in a thread. RunPod's SDK uploads a finished result while the next
     job is already starting; a blocking handler would freeze that upload.
     """
-    return await asyncio.to_thread(_locked_handler, job)
+    cancelled = threading.Event()
+    try:
+        return await asyncio.to_thread(_locked_handler, job, cancelled)
+    except asyncio.CancelledError:
+        cancelled.set()  # the thread cannot be killed, so tell it to stop at the next step
+        raise
 
 
 if __name__ == "__main__":
