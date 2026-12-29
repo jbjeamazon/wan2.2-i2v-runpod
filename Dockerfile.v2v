@@ -1,0 +1,27 @@
+# ── Video-to-video worker (handler_v2v.py) ───────────────────────────────────
+# Deliberately has NO model weights inside: they download on first start and are
+# cached on a RunPod network volume (mounted at /runpod-volume). This keeps the
+# image small enough for GitHub Actions and RunPod's 30-minute build limit.
+FROM runpod/pytorch:1.0.3-cu1281-torch260-ubuntu2204
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pinned to the versions the tests were run with (all accept the image's torch 2.6)
+RUN pip install --no-cache-dir \
+        "runpod==2.5.0" \
+        "diffusers==0.43.0" \
+        "transformers==5.27.1" \
+        "accelerate==1.16.0" \
+        "sentencepiece" \
+        "ftfy" \
+        "opencv-python-headless" \
+        "pillow" \
+        "numpy"
+
+COPY handler_v2v.py .
+
+CMD ["python", "-u", "handler_v2v.py"]
