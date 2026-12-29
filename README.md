@@ -124,7 +124,7 @@ A second, separate worker (`handler_v2v.py`, built from `Dockerfile.v2v`) redraw
 
 1. Get the image: merging to `main` runs **Build V2V Image**, which publishes `ghcr.io/<owner>/<repo>-v2v:latest`. Make that package public, or add registry credentials in RunPod.
 2. In RunPod, create a **network volume** of at least 100 GB. The weights (about 75 GB) are downloaded to it once.
-3. Create a **queue-based** serverless endpoint from the image: 80 GB GPU, the network volume attached, 20 GB container disk.
+3. Create a **queue-based** serverless endpoint from the image: 80 GB GPU, the network volume attached, 20 GB container disk. Under the advanced settings, allow only **CUDA 12.8 and newer**; on older hosts the worker fails to start with `unsatisfied condition: cuda>=12.8`.
 4. Set the **initialization timeout to 3600 s** (or the variable `RUNPOD_INIT_TIMEOUT=3600`). RunPod's default of 7 minutes can be too short for the first download.
 5. Set max workers to 1 until the first download has finished, so that two workers don't download at once.
 
@@ -146,7 +146,7 @@ python tools/restyle_video.py input.mp4 test.mp4 --endpoint ID --style-video sty
 python tools/restyle_video.py input.mp4 out.mp4 --endpoint ID --style-video styled.mp4
 ```
 
-Finished chunks are cached in `<output>.work`, so repeating the command after an interruption only pays for what is missing.
+Finished chunks are cached in `<output>.work`, so repeating the command after an interruption only pays for what is missing. Ctrl-C cancels the running jobs and submits nothing more. Variable-frame-rate videos (many phone and screen recordings) are refused with the command to convert them.
 
 | Option | Default | Use |
 |---|---|---|

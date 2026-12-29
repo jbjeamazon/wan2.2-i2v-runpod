@@ -7,17 +7,22 @@ optional reference images, following the clip's own structure and motion.
 Longer videos are split and rejoined by tools/restyle_video.py.
 """
 
+import asyncio
 import base64
 import binascii
 import os
 import subprocess
 import tempfile
+import threading
+from contextlib import contextmanager
 from io import BytesIO
 
-# Keep the weights on a network volume when one is attached. This must be set
-# before anything imports huggingface_hub.
-if os.path.isdir("/runpod-volume"):
-    os.environ.setdefault("HF_HOME", "/runpod-volume/huggingface")
+# Keep the weights on a network volume when one is attached. This overrides the
+# base image, which presets HF_HOME to /workspace (the small container disk), and
+# must happen before anything imports huggingface_hub.
+VOLUME = os.environ.get("V2V_VOLUME", "/runpod-volume")
+if os.path.isdir(VOLUME):
+    os.environ["HF_HOME"] = os.path.join(VOLUME, "huggingface")
 
 import cv2
 import numpy as np
@@ -125,6 +130,32 @@ def make_control(frame: np.ndarray, control: str, shadow_lift: float) -> np.ndar
     return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
 
 
+@contextmanager
+def exact_latent_mask(pipeline, references: int, kept: int):
+    """
+    Mark every kept frame as kept. The pipeline shrinks the mask to latent frames
+    by nearest-neighbour sampling, which ignores that latents hold 1+4+4+... video
+    frames, so by default only the first of 5 kept frames would be honoured.
+    """
+    if not kept:
+        yield
+        return
+    original = pipeline.prepare_masks
+    keep = references + (kept + 3) // 4
+
+    def prepare_masks(*args, **kwargs):
+        mask = original(*args, **kwargs).clone()
+        mask[:, :, :keep] = 0
+        mask[:, :, keep:] = 1
+        return mask
+
+    pipeline.prepare_masks = prepare_masks
+    try:
+        yield
+    finally:
+        del pipeline.prepare_masks
+
+
 def encode_video(frames: list[np.ndarray], fps: float) -> bytes:
     """H.264 encode, trading quality for size only if the response would be too big."""
     height, width = frames[0].shape[:2]
@@ -210,8 +241,9 @@ def handler(job: dict) -> dict:
     clip += [Image.fromarray(make_control(resize(f, size), control, shadow_lift)) for f in source[len(kept):]]
     mask = [Image.new("L", size, 0)] * len(kept) + [Image.new("L", size, 255)] * (count - len(kept))
 
-    # The model needs 4n+1 frames: repeat the last one, then trim the result.
-    padded = (count + 2) // 4 * 4 + 1
+    # The model needs 4n+1 frames, and at least as many latent frames as there are
+    # references: repeat the last frame, then trim the result.
+    padded = max((count + 2) // 4 * 4 + 1, 4 * (len(references) - 1) + 1)
     clip += [clip[-1]] * (padded - count)
     mask += [mask[-1]] * (padded - count)
 
@@ -225,24 +257,27 @@ def handler(job: dict) -> dict:
         pipe.scheduler.config, flow_shift=FLOW_SHIFT[resolution]
     )
     try:
-        result = pipe(
-            prompt=job_input["prompt"],
-            negative_prompt=job_input.get("negative_prompt", DEFAULT_NEGATIVE_PROMPT),
-            video=clip,
-            mask=mask,
-            reference_images=references or None,
-            conditioning_scale=conditioning_scale,
-            height=height,
-            width=width,
-            num_frames=padded,
-            num_inference_steps=steps,
-            guidance_scale=guidance_scale,
-            generator=torch.Generator(device="cpu").manual_seed(seed),
-            output_type="np",
-        )
+        with exact_latent_mask(pipe, len(references), len(kept)):
+            result = pipe(
+                prompt=job_input["prompt"],
+                negative_prompt=job_input.get("negative_prompt", DEFAULT_NEGATIVE_PROMPT),
+                video=clip,
+                mask=mask,
+                reference_images=references or None,
+                conditioning_scale=conditioning_scale,
+                height=height,
+                width=width,
+                num_frames=padded,
+                num_inference_steps=steps,
+                guidance_scale=guidance_scale,
+                generator=torch.Generator(device="cpu").manual_seed(seed),
+                output_type="np",
+            )
     except Exception as exc:
         torch.cuda.empty_cache()
         return {"error": f"Video generation failed: {exc}"}
+    if len(result.frames[0]) < count:
+        return {"error": f"The model returned {len(result.frames[0])} of {count} frames."}
 
     frames = [(np.clip(f, 0, 1) * 255).round().astype(np.uint8) for f in result.frames[0][:count]]
 
@@ -258,6 +293,22 @@ def handler(job: dict) -> dict:
     }
 
 
+_one_at_a_time = threading.Lock()
+
+
+def _locked_handler(job: dict) -> dict:
+    with _one_at_a_time:
+        return handler(job)
+
+
+async def async_handler(job: dict) -> dict:
+    """
+    Run the job in a thread. RunPod's SDK uploads a finished result while the next
+    job is already starting; a blocking handler would freeze that upload.
+    """
+    return await asyncio.to_thread(_locked_handler, job)
+
+
 if __name__ == "__main__":
     pipe = load_pipeline()
-    runpod.serverless.start({"handler": handler})
+    runpod.serverless.start({"handler": async_handler})
