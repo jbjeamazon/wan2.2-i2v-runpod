@@ -200,7 +200,11 @@ def call(url, key, body=None, patience=60.0):
             with urllib.request.urlopen(request, timeout=120) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
-            error = HttpError(exc.code, exc.read()[:300])
+            try:
+                detail = exc.read(300)
+            except (OSError, http.client.HTTPException):
+                detail = b""  # the line was cut while sending the error page
+            error = HttpError(exc.code, detail)
             if exc.code != 429 and (submitting or exc.code < 500):
                 if submitting and exc.code >= 500:
                     raise RuntimeError(f"{error}. The job may have started anyway: check the endpoint's "

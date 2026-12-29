@@ -286,6 +286,13 @@ class ClientTest(unittest.TestCase):
                 job = self.path.rsplit("/", 1)[1]
                 polls[job] = polls.get(job, 0) + 1
                 override = test.status_reply(job, polls[job])
+                if override == "cut":  # an error page that breaks off
+                    self.send_response(502)
+                    self.send_header("Content-Length", "500")
+                    self.end_headers()
+                    self.wfile.write(b"x")
+                    self.close_connection = True
+                    return
                 if override == "drop":
                     self.close_connection = True
                     return
@@ -350,8 +357,10 @@ class ClientTest(unittest.TestCase):
             begin, end, kept = chunk = min(errors, key=errors.get)
             chunks.remove(chunk)
             images = [np.array(worker.decode_image(x))[..., ::-1] for x in sent["keep_frames"]]
-            for image, frame in zip(images, self.frames[begin:begin + kept]):
-                self.assertLess(np.abs(image.astype(int) - frame).mean(), 4)
+            for number, image in enumerate(images, begin):
+                image = cv2.resize(image, (320, 128), interpolation=cv2.INTER_AREA).astype(int)
+                distance = [np.abs(image - frame).mean() for frame in self.frames]
+                self.assertEqual(int(np.argmin(distance)), number)
             style, extra = [np.array(worker.decode_image(x))[..., ::-1] for x in sent["reference_images"]]
             self.assertLess(np.abs(style.astype(int) - self.frames[(begin + kept + end) // 2]).mean(), 4)
             self.assertEqual(extra.max(), 0)
@@ -373,7 +382,7 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(len(self.calls), total)
 
     def test_dropped_connections_do_not_lose_or_repeat_jobs(self):
-        self.status_reply = lambda job, n: "drop" if n in (1, 2) else None
+        self.status_reply = lambda job, n: {1: "drop", 2: "cut"}.get(n)
         with mock.patch.object(client.interrupted, "wait", return_value=False):
             self.assert_same(self.run_client(), self.frames)
         self.assertEqual(len(self.bodies), 5)
